@@ -1,0 +1,11 @@
+Launch sync, 12 Nov
+Attendees: Priya, Arjun, Meera
+
+- We agreed to launch CSV Cleaner this Friday.
+- Decided to keep the free tier at 3 runs per user.
+- Priya will write the setup guide by Thursday.
+- Arjun: I will fix the byte-order mark bug by end of week.
+- Record a 30 second demo video.
+- TODO: update the pricing page
+- Do we need a Hindi version of the listing?
+- Meera mentioned the logo looks blurry on mobile.
