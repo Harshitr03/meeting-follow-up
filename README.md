@@ -60,6 +60,31 @@ python3 -c 'import base64,json; print(json.dumps({"input": {"text": "", "attachm
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"]["text"])'
 ```
 
+## Long recordings
+
+`/invoke` keeps the caller waiting, so it suits recordings of up to about 15 minutes. For longer ones, up to 3 hours, 500 MB
+or a video file, set `JOBS_DIR` and use jobs. This needs ffmpeg; `Dockerfile.jobs` includes it.
+
+```sh
+JOBS_DIR=./jobs-data GEMINI_API_KEY=... python3 server.py
+```
+
+```sh
+curl -X POST -T meeting.mp3 -H 'X-Meeting-Context: Launch%20sync' http://127.0.0.1:8080/jobs
+curl http://127.0.0.1:8080/jobs/<id>
+curl -X DELETE http://127.0.0.1:8080/jobs/<id>
+```
+
+The first call returns an `id` at once. `status` then moves through `queued`, `transcribing` (with `parts_done` and
+`parts_total`) and `summarising` to `done` or `failed`. A finished job has `follow_up` and `transcript`.
+
+- The recording is cut at pauses into parts of about 10 minutes. Finished parts are saved, so a restart carries on.
+- Speaker numbers restart in every part, so they read `Speaker 1 (part 2)`. The bot doesn't guess that two of them are
+  the same person.
+- One job runs at a time and up to 5 can be unfinished. Temporary model errors are retried for a few minutes.
+- The recording is deleted when the job ends, and the result after `JOB_KEEP_HOURS` (default 24).
+- Jobs use the server's own `GEMINI_API_KEY`. Set `BOT_AUTH_TOKEN` before exposing this endpoint.
+
 ## Limits
 
 - Notes up to 30,000 characters per message. Recordings up to 14 MB. Request bodies up to 24 MiB.
@@ -93,7 +118,7 @@ Run the tests with `python3 -B -m unittest -v`.
 
 ## Roadmap: joining live meetings
 
-Today the bot works after a meeting, from notes or a recording. It doesn't join calls yet. The plan:
+Today the bot works after a meeting, from notes or a recording of up to 3 hours. It doesn't join calls yet. The plan:
 
 1. **Silent notetaker.** Send it a Google Meet link. It asks to join as a named guest, records once the host
    admits it, and sends the follow-up when the meeting ends. Zoom and Teams come after Meet.

@@ -3,16 +3,20 @@ import hmac
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 from http import HTTPStatus
 from socketserver import ThreadingMixIn
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 from wsgiref.simple_server import WSGIServer, make_server
 
+import audio
+from audio import timestamp
 from errors import BotError, bad_input, error_reply, from_gemini, log_failure, misconfigured, provider_failed, too_long
+from jobs import Jobs, with_retries
 
 
 MAX_BODY_BYTES = 24 * 1024 * 1024
@@ -22,6 +26,8 @@ MAX_REPLY_CHARS = 12_000
 # Base64 grows audio by a third; 14 MB keeps the inline Gemini request under its 20 MB limit.
 MAX_AUDIO_BYTES = 14_000_000
 MAX_TRANSCRIPT_CHARS = 80_000
+MAX_UPLOAD_BYTES = 500_000_000
+MAX_CONTEXT_CHARS = 2_000
 NO_SPEECH = "NO_SPEECH"
 GEMINI_AUDIO_TYPES = {
     "audio/wav": "audio/wav", "audio/x-wav": "audio/wav", "audio/wave": "audio/wav",
@@ -64,7 +70,7 @@ follow-up email. Keep emails short and use only facts from the notes and earlier
 who is sending the email, so sign it "[Your name]" unless the user says who they are."""
 
 LABEL = re.compile(r"^(open question|question|decision|action item|action|todo)s?\s*[:\-]\s*", re.I)
-SPEAKER = re.compile(r"^([A-Z][a-z]+|Speaker \d+):\s+")
+SPEAKER = re.compile(r"^([A-Z][a-z]+|Speaker \d+(?: \(part \d+\))?):\s+")
 BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.)]|\[\d{1,2}:\d{2}(?::\d{2})?\])\s*")
 DECISION = re.compile(r"\b(decided|agreed)\b", re.I)
 ACTION = re.compile(r"\b(will|todo|action)\b|'ll\b", re.I)
@@ -214,20 +220,14 @@ def call_gemini(api_key, system, contents, *, max_tokens, max_chars, timeout, fa
     return reply
 
 
-def generate_follow_up(turns, api_key):
+def generate_follow_up(turns, api_key, timeout=15):
     contents = [{"role": "model" if turn["role"] == "bot" else "user", "parts": [{"text": turn["text"]}]}
                 for turn in turns]
     return call_gemini(
-        api_key, INSTRUCTIONS, contents, max_tokens=4096, max_chars=MAX_REPLY_CHARS, timeout=15,
+        api_key, INSTRUCTIONS, contents, max_tokens=4096, max_chars=MAX_REPLY_CHARS, timeout=timeout,
         failed="The follow-up could not be generated. Try again shortly.",
         incomplete="The model did not return a complete follow-up. Try again, or split long notes into two messages.",
     )
-
-
-def timestamp(seconds):
-    hours, rest = divmod(int(seconds), 3600)
-    minutes, secs = divmod(rest, 60)
-    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes:02}:{secs:02}"
 
 
 def transcribe_gemini(media_type, data, api_key):
@@ -271,7 +271,7 @@ def transcribe_local(data):
     return "\n".join(lines)
 
 
-def transcribe(media_type, data, api_key):
+def run_transcriber(media_type, data, api_key):
     if len(data) > MAX_AUDIO_BYTES:
         raise too_long(f"Recordings can be up to {MAX_AUDIO_BYTES / 1_000_000:g} MB. "
                        "Send a shorter or lower-bitrate recording.")
@@ -286,7 +286,12 @@ def transcribe(media_type, data, api_key):
         transcript = transcribe_local(data)
     else:
         raise misconfigured("TRANSCRIBER must be gemini or local")
-    if not transcript or transcript == NO_SPEECH:
+    return "" if transcript == NO_SPEECH else transcript
+
+
+def transcribe(media_type, data, api_key):
+    transcript = run_transcriber(media_type, data, api_key)
+    if not transcript:
         raise bad_input("No speech was found in the recording.")
     return transcript
 
@@ -319,7 +324,7 @@ def parse_recordings(attachments):
     return recordings
 
 
-def follow_up(notes, history, api_key):
+def follow_up(notes, history, api_key, timeout=15):
     if os.environ.get("MEETING_FOLLOW_UP_DEMO") == "1":
         if history:
             return "Follow-up requests need AI mode. Paste new notes to try demo extraction again."
@@ -329,7 +334,7 @@ def follow_up(notes, history, api_key):
     turns = merge_roles([*trim_history(merge_roles(history)), {"role": "user", "text": notes}])
     if turns[0]["role"] == "bot":
         turns.insert(0, {"role": "user", "text": "(Uploaded a meeting recording.)"})
-    return generate_follow_up(turns, api_key)
+    return generate_follow_up(turns, api_key, timeout)
 
 
 def respond(notes, recordings, history, api_key):
@@ -354,12 +359,95 @@ def respond(notes, recordings, history, api_key):
     return follow_up(notes, history, api_key)
 
 
-def invoke(environ):
+def process_job(job, folder, update):
+    api_key = os.environ.get("GEMINI_API_KEY")
+    update(status="transcribing")
+    duration, pauses = audio.normalise(folder / "upload", folder / "audio.wav")
+    chunks = audio.plan_chunks(duration, pauses)
+    placed = []
+    for number, (start, end) in enumerate(chunks, 1):
+        update(parts_done=number - 1, parts_total=len(chunks))
+        saved = folder / f"part-{number}.txt"
+        if not saved.exists():
+            audio.cut(folder / "audio.wav", folder / "part.mp3", start, end)
+            data = (folder / "part.mp3").read_bytes()
+            text = with_retries(lambda: run_transcriber("audio/mp3", data, api_key))
+            (folder / "part.tmp").write_text(text)
+            (folder / "part.tmp").replace(saved)
+        placed.append(audio.place(saved.read_text(), start, end, number if len(chunks) > 1 else None))
+    transcript = "\n".join(text for text in placed if text)
+    if not transcript:
+        raise bad_input("No speech was found in the recording.")
+
+    update(status="summarising", parts_done=len(chunks))
+    context = f"{job['context']}\n\n" if job["context"] else ""
+    if len(chunks) > 1:
+        context += ('Speaker labels restart in every part of this transcript. "Speaker 1 (part 1)" and '
+                    '"Speaker 1 (part 2)" may be different people, so never treat them as the same person.\n\n')
+    notes = f"{context}Meeting transcript:\n{transcript}"
+    try:
+        return {"follow_up": with_retries(lambda: follow_up(notes, [], api_key, timeout=60)), "transcript": transcript}
+    except BotError as error:
+        log_failure(error)
+        return {"follow_up": None, "transcript": transcript,
+                "error": {"code": error.code, "message": str(error), "retryable": error.retryable}}
+
+
+def open_jobs():
+    folder = os.environ.get("JOBS_DIR")
+    if not folder:
+        return None
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("JOBS_DIR needs ffmpeg to split recordings. Install it, or unset JOBS_DIR.")
+    return Jobs(folder, process_job, float(os.environ.get("JOB_KEEP_HOURS") or 24))
+
+
+jobs = None
+
+
+def job_view(job):
+    fields = ("id", "status", "parts_done", "parts_total", "follow_up", "transcript", "error")
+    return {name: job[name] for name in fields if name in job}
+
+
+def create_job(environ):
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    if length <= 0:
+        raise BotError("bad_request", "Send the recording as the request body, with a Content-Length.", status=400)
+    if length > MAX_UPLOAD_BYTES:
+        raise too_long(f"Recordings can be up to {MAX_UPLOAD_BYTES // 1_000_000} MB.")
+    # A header, not a query string, because the server prints request lines to its log.
+    context = unquote(environ.get("HTTP_X_MEETING_CONTEXT", "")).strip()
+    if len(context) > MAX_CONTEXT_CHARS:
+        raise too_long(f"Meeting context can be up to {MAX_CONTEXT_CHARS:,} characters.")
+    return HTTPStatus.ACCEPTED, job_view(jobs.add(environ["wsgi.input"], length, context))
+
+
+def handle_job(method, path, environ):
+    check_token(environ)
+    if (method, path) == ("POST", "/jobs"):
+        return create_job(environ)
+    job_id = path.removeprefix("/jobs/")
+    if method == "GET" and (job := jobs.load(job_id)):
+        return HTTPStatus.OK, job_view(job)
+    if method == "DELETE" and jobs.delete(job_id):
+        return HTTPStatus.OK, {"id": job_id, "status": "deleted"}
+    raise BotError("bad_request", "Job not found. Results are deleted after a while.", status=404)
+
+
+def check_token(environ):
     token = os.environ.get("BOT_AUTH_TOKEN")
     if token:
         actual = environ.get("HTTP_AUTHORIZATION", "").encode()
         if not hmac.compare_digest(actual, f"Bearer {token}".encode()):
             raise BotError(None, "This bot rejected the platform's credentials. Let the bot's owner know.", status=401)
+
+
+def invoke(environ):
+    check_token(environ)
 
     try:
         length = int(environ.get("CONTENT_LENGTH") or 0)
@@ -399,6 +487,11 @@ def app(environ, start_response):
             status, payload = invoke(environ)
         except BotError as error:
             status, payload = error_reply(error)
+    elif jobs and (route[1] == "/jobs" or route[1].startswith("/jobs/")):
+        try:
+            status, payload = handle_job(*route, environ)
+        except BotError as error:
+            status, payload = error_reply(error)
     else:
         status, payload = error_reply(BotError("bad_request", "Route not found.", status=404))
 
@@ -414,6 +507,9 @@ def app(environ, start_response):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8080"))
     host = os.environ.get("BOT_HOST", "127.0.0.1")
+    jobs = open_jobs()
+    if jobs:
+        jobs.start()
     with make_server(host, port, app, server_class=ThreadedServer) as server:
         print(f"Meeting Follow-Up is listening on {host}:{server.server_port}", flush=True)
         server.serve_forever()

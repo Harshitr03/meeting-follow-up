@@ -7,7 +7,7 @@ ENV HF_HOME=/app/models WHISPER_MODEL=${WHISPER_MODEL} TRANSCRIBER=local
 # Bake the weights in so the container starts and runs without network access.
 RUN python -c "import os; from faster_whisper import WhisperModel; WhisperModel(os.environ['WHISPER_MODEL'], device='cpu', compute_type='int8')" \
     && chmod -R a+rX /app/models
-COPY errors.py server.py ./
+COPY audio.py errors.py jobs.py server.py ./
 ENV BOT_HOST=0.0.0.0 HF_HUB_OFFLINE=1
 USER 65534:65534
 EXPOSE 8080

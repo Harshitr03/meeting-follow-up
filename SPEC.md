@@ -86,7 +86,7 @@ Sending email or calendar invites, audio recordings as input (phase 2), joining 
 | Phase | What the person does | What the bot adds | Needs | Status |
 | --- | --- | --- | --- | --- |
 | 1. Transcript | Pastes notes or a transcript into chat | Follow-up and revisions in chat | Nothing new | Built |
-| 2. Recording | Uploads an audio recording (video later) | Transcribes it, then runs phase 1 on the transcript | Audio attachments; background jobs for long recordings | Built for recordings up to 14 MB |
+| 2. Recording | Uploads an audio recording (video later) | Transcribes it, then runs phase 1 on the transcript | Audio attachments; background jobs for long recordings | Built: 14 MB in chat, 3 hours as a job |
 | 3. Silent notetaker | Sends a meeting link before the meeting | Joins as a named guest, records, sends the follow-up when the meeting ends | Long jobs (an hour or more), results delivered later | Planned, next |
 | 4. Participant | Talks to it during the meeting | Live notes, answers questions in the meeting chat when addressed by name | Phase 3 plus real-time audio | Planned |
 
@@ -105,7 +105,7 @@ audio attachment ─► transcribe (TRANSCRIBER) ─► transcript ─► follow
 **Input (v1).**
 - One recording per message, as `input.attachments: [{type: "audio", media_type, data_base64}]`.
 - Gemini accepts wav, mp3, aiff, aac, ogg and flac. The local transcriber accepts any audio container ffmpeg can read.
-- Up to 14 MB of audio, which keeps the base64 request to Gemini under its 20 MB inline limit. That's about 15 minutes of mp3 at 128 kbps, or longer at lower bitrates. Larger files need the Gemini Files API or background jobs, both later.
+- Up to 14 MB of audio, which keeps the base64 request to Gemini under its 20 MB inline limit. That's about 15 minutes of mp3 at 128 kbps, or longer at lower bitrates. Larger files go through `POST /jobs`, which splits them.
 - The message text is optional context ("Launch sync on 12 Nov, attendees Priya, Arjun, Meera") and is passed along with the transcript.
 
 **Transcript.**
@@ -114,9 +114,9 @@ audio attachment ─► transcribe (TRANSCRIBER) ─► transcript ─► follow
 
 **Reply.** The phase 1 follow-up, then a `Transcript` section. The transcript has to be in the reply. History only carries text, so the bot's reply is the only way follow-ups can see what was said.
 
-**Timeouts.** Transcription gets its own timeout (`TRANSCRIBE_TIMEOUT_SECONDS`, default 60). The caller's timeout must be raised for audio. Background jobs are the real fix.
+**Timeouts.** Transcription gets its own timeout (`TRANSCRIBE_TIMEOUT_SECONDS`, default 60). The caller's timeout must be raised for audio. Longer recordings use background jobs instead.
 
-**Later in phase 2:** video files, the Gemini Files API for long recordings, speaker diarisation for Whisper, and timestamps on each action item.
+**Later in phase 2:** matching speakers across the parts of a long recording, speaker diarisation for Whisper, and timestamps on each action item.
 
 ### Phase 3: Silent notetaker
 
@@ -130,6 +130,8 @@ Meeting link ─► Joiner (headless browser as a guest) ─► audio ─► tra
 - The follow-up arrives as a reply in the chat that started it, and optionally by email.
 
 **Build order.** Each step is usable or testable before the next one starts.
+
+Steps 1 and 2 are built (`jobs.py` and `audio.py`). The joiner is next.
 
 | Step | What gets built | Done when |
 | --- | --- | --- |
@@ -158,5 +160,4 @@ bot is a small stateless server that answers in seconds.
 ## Open questions
 
 - Should the follow-up email draft be its own command, or only appear when asked?
-- Phase 2: is 90 minutes the right upload limit, given CPU transcription time?
 - Phase 3: how long should recordings be kept after the follow-up is sent? The default should be to delete them.
